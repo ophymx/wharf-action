@@ -1,0 +1,169 @@
+# Smoke tests for the three composite actions in this repo.
+#
+# We can't currently exercise `setup` against a real apt-wharf release
+# (the upstream isn't tagged yet), so the publish job uses the shell
+# stubs under tests/stubs/ in lieu of installing the real binaries.
+# This still catches actual bugs in our action logic — argv shape,
+# tool detection, plan handoff, exit handling — without coupling CI to
+# upstream release cadence. When apt-wharf ships a real release,
+# replace the "Install stubs onto PATH" step with `uses: ./setup`.
+
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # ────────────────────────────────────────────────────────────────
+  # Job 1: matrix-action logic. No apt-wharf required.
+  # ────────────────────────────────────────────────────────────────
+  matrix-scan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      empty:  ${{ steps.scan.outputs.empty }}
+      count:  ${{ steps.scan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: scan
+        uses: ./matrix
+        with:
+          configs-dir: tests/fixtures
+
+      - name: Assert matrix shape
+        env:
+          MATRIX: ${{ steps.scan.outputs.matrix }}
+          COUNT:  ${{ steps.scan.outputs.count }}
+          EMPTY:  ${{ steps.scan.outputs.empty }}
+        run: |
+          set -euo pipefail
+
+          # 3 recipe-bearing fixtures + 1 no-recipe (skipped with warning)
+          if [ "$COUNT" != "3" ]; then
+            echo "::error::expected count=3, got $COUNT"
+            exit 1
+          fi
+          if [ "$EMPTY" != "false" ]; then
+            echo "::error::expected empty=false, got $EMPTY"
+            exit 1
+          fi
+
+          # Each tool should appear exactly once.
+          for t in cooper staves chandler; do
+            n=$(printf '%s' "$MATRIX" | jq -r --arg t "$t" '[.[] | select(.tool == $t)] | length')
+            if [ "$n" != "1" ]; then
+              echo "::error::expected 1 $t entry, got $n"
+              exit 1
+            fi
+          done
+
+          # All entries should reference an existing recipe file.
+          printf '%s' "$MATRIX" | jq -r '.[] | .config' | while read -r f; do
+            [ -f "$f" ] || { echo "::error::matrix references missing file: $f"; exit 1; }
+          done
+
+          echo "matrix-scan OK"
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 2: publish action against each fixture, validate mode.
+  # Exercises tool detection + binary invocation. Uses stubs.
+  # ────────────────────────────────────────────────────────────────
+  publish-validate:
+    runs-on: ubuntu-latest
+    needs: matrix-scan
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.matrix-scan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install stubs onto PATH
+        # The publish action assumes cooper/staves/chandler/drayman are
+        # on PATH. Replace this step with `uses: ./setup` once apt-wharf
+        # ships a real release.
+        run: echo "$GITHUB_WORKSPACE/tests/stubs" >> "$GITHUB_PATH"
+
+      - uses: ./publish
+        with:
+          config-dir: ${{ matrix.pkg.dir }}
+          tool:       ${{ matrix.pkg.tool }}
+          mode:       validate
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 3: publish action in full publish mode against each fixture.
+  # Asserts the discover → reconcile handoff works. Uses stubs.
+  # ────────────────────────────────────────────────────────────────
+  publish-full:
+    runs-on: ubuntu-latest
+    needs: matrix-scan
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.matrix-scan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install stubs onto PATH
+        run: echo "$GITHUB_WORKSPACE/tests/stubs" >> "$GITHUB_PATH"
+
+      - id: pub
+        uses: ./publish
+        with:
+          config-dir:    ${{ matrix.pkg.dir }}
+          tool:          ${{ matrix.pkg.tool }}
+          mode:          publish
+          backend:       aptly
+          aptly-url:     https://aptly.example.invalid
+          repo:          test-repo
+          publish-distribution: stable
+
+      - name: Assert plan was written
+        env:
+          PLAN: ${{ steps.pub.outputs.plan }}
+        run: |
+          set -euo pipefail
+          [ -f "$PLAN" ] || { echo "::error::plan not written: $PLAN"; exit 1; }
+          # The stubs emit a known shape; verify the action picked the
+          # right tool by checking the embedded "tool" field.
+          got=$(jq -r '.tool' "$PLAN")
+          want='${{ matrix.pkg.tool }}'
+          if [ "$got" != "$want" ]; then
+            echo "::error::plan tool=$got, expected $want"
+            exit 1
+          fi
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 4: empty-matrix path. Asserts the action sets empty=true
+  # when no recipe-bearing dirs are present, so workflow gating with
+  # `if: needs.X.outputs.empty == 'false'` works.
+  # ────────────────────────────────────────────────────────────────
+  matrix-empty:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Make an empty scan target
+        run: |
+          mkdir -p /tmp/empty-scan/no-recipe
+          # /tmp/empty-scan/no-recipe has no recipe → emit_one returns 1
+
+      - id: scan
+        uses: ./matrix
+        with:
+          configs-dir: /tmp/empty-scan
+
+      - name: Assert empty=true, count=0
+        env:
+          MATRIX: ${{ steps.scan.outputs.matrix }}
+          COUNT:  ${{ steps.scan.outputs.count }}
+          EMPTY:  ${{ steps.scan.outputs.empty }}
+        run: |
+          set -euo pipefail
+          [ "$COUNT" = "0" ] || { echo "::error::count=$COUNT, expected 0"; exit 1; }
+          [ "$EMPTY" = "true" ] || { echo "::error::empty=$EMPTY, expected true"; exit 1; }
+          [ "$MATRIX" = "[]" ] || { echo "::error::matrix=$MATRIX, expected []"; exit 1; }

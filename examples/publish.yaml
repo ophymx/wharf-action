@@ -1,0 +1,112 @@
+# Example: replace an inlined `for dir in configs/*/` shell loop with
+# the wharf-action matrix + publish actions on a plain runner.
+#
+# Three jobs:
+#   plan      — enumerates configs/*/ and emits a job matrix.
+#   validate  — fans out one job per config, runs `<tool> validate` only.
+#               All packages validate before any of them publish.
+#   publish   — fans out one job per config, runs discover + drayman reconcile.
+#               fail-fast: false → one bad package never blocks the rest.
+#
+# Each matrix job installs the apt-wharf CLIs via wharf-action/setup,
+# which caches under RUNNER_TOOL_CACHE so repeat runs on the same
+# runner skip the download.
+
+name: publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'configs/**'
+      - '.github/workflows/publish.yaml'
+  schedule:
+    # Every 8 hours. Catches upstream releases that didn't trigger a
+    # commit here yet (vendor cuts new version → discover sees it on
+    # the next run → drayman builds → publishes).
+    - cron: '0 6,14,22 * * *'
+  workflow_dispatch:
+
+env:
+  APT_WHARF_VERSION: '0.2.0'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      empty:  ${{ steps.plan.outputs.empty }}
+    steps:
+      # fetch-depth: 0 — staves + chandler derive source_date_epoch from
+      # `git log -n 1 -- <path>`. A shallow clone returns the workflow-
+      # trigger commit's timestamp instead of the actual last-touch
+      # commit, perturbing build_inputs_hash on every push.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: plan
+        uses: ophymx/wharf-action/matrix@v1
+        with:
+          configs-dir: configs
+
+  validate:
+    needs: plan
+    if: needs.plan.outputs.empty == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: ophymx/wharf-action/setup@v1
+        with:
+          version: ${{ env.APT_WHARF_VERSION }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: ophymx/wharf-action/publish@v1
+        with:
+          config-dir: ${{ matrix.pkg.dir }}
+          tool:       ${{ matrix.pkg.tool }}
+          mode:       validate
+
+  publish:
+    needs: [plan, validate]
+    if: needs.plan.outputs.empty == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: ophymx/wharf-action/setup@v1
+        with:
+          version: ${{ env.APT_WHARF_VERSION }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: ophymx/wharf-action/publish@v1
+        with:
+          config-dir:           ${{ matrix.pkg.dir }}
+          tool:                 ${{ matrix.pkg.tool }}
+          mode:                 publish
+          github-token:         ${{ secrets.GH_PAT_TOKEN }}
+          backend:              aptly
+          aptly-url:            ${{ secrets.APTLY_API_URL }}
+          aptly-token:          ${{ secrets.APTLY_TOKEN }}
+          repo:                 my-repo
+          publish-prefix:       'filesystem:my-endpoint:.'
+          publish-distribution: stable

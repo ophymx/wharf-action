@@ -1,0 +1,5 @@
+# Fixture for wharf-action smoke tests. Shape mirrors apt-wharf's
+# staves-demo example.
+
+packages:
+  - ./packages/stub-pkg

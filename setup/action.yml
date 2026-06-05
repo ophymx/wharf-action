@@ -1,0 +1,156 @@
+name: wharf-action / setup
+description: >
+  Download the apt-wharf release tarball and put cooper, staves,
+  chandler, and drayman on PATH. Suitable for plain runners that don't
+  already have apt-wharf installed via a builder image.
+
+inputs:
+  version:
+    description: >
+      Version to install (e.g. `0.2.0`), or `latest` to resolve the
+      newest release via the release-host API. Accepts both `0.2.0`
+      and `v0.2.0`; the leading `v` is stripped before building the URL.
+    required: false
+    default: latest
+  repo:
+    description: >
+      `<owner>/<repo>` to download release artifacts from. Path shape
+      is identical on GitHub, Gitea, and Forgejo.
+    required: false
+    default: ophymx/apt-wharf
+  api-url:
+    description: >
+      Base URL of the release-host REST API. Defaults to GitHub. For a
+      Gitea/Forgejo instance use `https://<host>/api/v1`; for GitHub
+      Enterprise Server use `https://<host>/api/v3`.
+    required: false
+    default: https://api.github.com
+  download-url:
+    description: >
+      Base URL the release tarball is downloaded from. Defaults to
+      GitHub. For Gitea/Forgejo or GHE Server, use the instance root
+      (e.g. `https://gitea.example.com`).
+    required: false
+    default: https://github.com
+  github-token:
+    description: >
+      Token for the release-host API. Optional, but recommended on
+      shared runners to dodge unauthenticated rate limits and required
+      for private release assets. Despite the name, this works against
+      Gitea/Forgejo too — both accept `Authorization: Bearer <token>`.
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: Resolved version (always concrete, never `latest`).
+    value: ${{ steps.install.outputs.version }}
+  install-dir:
+    description: Directory added to PATH.
+    value: ${{ steps.install.outputs.install-dir }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        VERSION_IN: ${{ inputs.version }}
+        REPO: ${{ inputs.repo }}
+        API_URL: ${{ inputs.api-url }}
+        DOWNLOAD_URL: ${{ inputs.download-url }}
+        TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        case "$(uname -m)" in
+          x86_64)  arch=amd64   ;;
+          aarch64) arch=arm64   ;;
+          armv7l)  arch=armv7   ;;
+          riscv64) arch=riscv64 ;;
+          *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+        esac
+
+        version="${VERSION_IN#v}"
+        if [ "$version" = "latest" ]; then
+          auth=()
+          [ -n "${TOKEN:-}" ] && auth=(-H "Authorization: Bearer $TOKEN")
+          # Path shape `/repos/<owner>/<repo>/releases/latest` is shared
+          # by GitHub, Gitea, and Forgejo APIs; only the base URL differs.
+          resp=$(curl -fsSL "${auth[@]}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API_URL}/repos/${REPO}/releases/latest")
+          if command -v jq >/dev/null 2>&1; then
+            tag=$(printf '%s' "$resp" | jq -r '.tag_name // empty')
+          else
+            # Fallback for minimal runners without jq. Brittle to JSON
+            # format quirks (escaped quotes, whitespace) but works for
+            # the typical GitHub/Gitea response shape.
+            tag=$(printf '%s' "$resp" \
+              | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
+              | head -1 \
+              | sed -E 's/.*"([^"]+)"$/\1/')
+          fi
+          [ -n "$tag" ] || { echo "::error::failed to resolve latest version from ${API_URL}/repos/${REPO}"; exit 1; }
+          version="${tag#v}"
+          echo "Resolved latest -> ${version}"
+        fi
+
+        # Tool-cache layout. RUNNER_TOOL_CACHE is set by GitHub-hosted
+        # runners and most self-hosted/Gitea runners; falls back to
+        # ~/.local/share so the action still works elsewhere.
+        cache_root="${RUNNER_TOOL_CACHE:-$HOME/.local/share}"
+        install_dir="${cache_root}/apt-wharf/${version}/${arch}"
+
+        if [ -x "$install_dir/cooper" ]; then
+          # Fast path: cached. Avoid acquiring the install lock in the
+          # common case where every matrix job sees the warm cache.
+          echo "apt-wharf ${version} already cached at ${install_dir}"
+        else
+          # Slow path: serialize concurrent first-installs from the same
+          # matrix fan-out. Without the lock, two jobs racing past the
+          # check above would both download + `install`, and a third
+          # reader could observe a half-populated install_dir (cooper
+          # present, drayman not yet written). flock + a re-check inside
+          # the lock gives one-writer semantics; losers see the warm
+          # cache on the re-check and skip straight to the smoke test.
+          # Lock is per (version, arch) so distinct versions don't
+          # serialize on each other.
+          mkdir -p "$cache_root/apt-wharf"
+          lockfile="$cache_root/apt-wharf/.lock-${version}-${arch}"
+          (
+            flock -x 200
+            if [ -x "$install_dir/cooper" ]; then
+              echo "apt-wharf ${version} already cached at ${install_dir} (raced)"
+            else
+              url="${DOWNLOAD_URL}/${REPO}/releases/download/v${version}/apt-wharf_${version}_linux_${arch}.tar.gz"
+              echo "Installing apt-wharf ${version} (${arch}) from ${url}"
+              mkdir -p "$install_dir"
+              tmp=$(mktemp -d)
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "$url" -o "$tmp/apt-wharf.tar.gz"
+              tar -C "$tmp" -xzf "$tmp/apt-wharf.tar.gz"
+              for b in cooper staves chandler drayman; do
+                if [ -f "$tmp/$b" ]; then
+                  install -m 0755 "$tmp/$b" "$install_dir/$b"
+                else
+                  echo "::warning::tarball missing $b — skipping"
+                fi
+              done
+            fi
+          ) 200>"$lockfile"
+        fi
+
+        echo "$install_dir" >> "$GITHUB_PATH"
+        echo "version=${version}"           >> "$GITHUB_OUTPUT"
+        echo "install-dir=${install_dir}"   >> "$GITHUB_OUTPUT"
+
+        # Smoke-test so misconfigured caches (or a future tarball that
+        # drops a binary) fail loud at install time rather than later in
+        # a `discover` or `drayman reconcile` invocation.
+        for b in cooper staves chandler drayman; do
+          "$install_dir/$b" --version >/dev/null || {
+            echo "::error::missing or broken $b in $install_dir"
+            exit 1
+          }
+        done

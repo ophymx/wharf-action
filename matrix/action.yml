@@ -1,0 +1,119 @@
+name: wharf-action / matrix
+description: >
+  Enumerate apt-wharf config directories and emit a job matrix.
+  Scans `configs-dir`/*/ for the first of `cooper.yaml`, `staves.yaml`,
+  or `chandler.yaml` and produces one matrix entry per match.
+
+inputs:
+  configs-dir:
+    description: Directory containing per-package subdirectories.
+    required: false
+    default: configs
+  paths:
+    description: >
+      Optional newline-separated list of specific config dirs to include
+      (relative to repo root). When set, the matrix is restricted to
+      those entries instead of scanning `configs-dir`. Useful for
+      "changed configs" flows driven by a path filter.
+    required: false
+    default: ""
+
+outputs:
+  matrix:
+    description: >
+      JSON array. Each element: `{name, dir, tool, config}`.
+      `tool` is `cooper`, `staves`, or `chandler`.
+    value: ${{ steps.scan.outputs.matrix }}
+  empty:
+    description: '"true" when matrix is empty, else "false".'
+    value: ${{ steps.scan.outputs.empty }}
+  count:
+    description: Number of matrix entries.
+    value: ${{ steps.scan.outputs.count }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        CONFIGS_DIR: ${{ inputs.configs-dir }}
+        PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+
+        if command -v jq >/dev/null 2>&1; then HAVE_JQ=1; else HAVE_JQ=0; fi
+
+        emit_one() {
+          # $1 = dir (no trailing slash). Writes one JSON object to
+          # stdout; warnings go to stderr so the runner picks them up
+          # (callers consume stdout via command substitution).
+          local dir name tool cfg
+          dir="${1%/}"
+          name="$(basename "$dir")"
+          if   [ -f "$dir/cooper.yaml"   ]; then tool=cooper;   cfg="$dir/cooper.yaml"
+          elif [ -f "$dir/staves.yaml"   ]; then tool=staves;   cfg="$dir/staves.yaml"
+          elif [ -f "$dir/chandler.yaml" ]; then tool=chandler; cfg="$dir/chandler.yaml"
+          else
+            echo "::warning::$dir has no recognized recipe (cooper/staves/chandler.yaml) — skipping" >&2
+            return 1
+          fi
+          # jq -n --arg safely escapes "/\\ in the inputs. The printf
+          # fallback is safe for apt package names (no special chars)
+          # but would corrupt JSON if a caller passed an arbitrary path
+          # via the `paths` input that contained " or \.
+          if [ "$HAVE_JQ" = 1 ]; then
+            jq -nc --arg name "$name" --arg dir "$dir" \
+                   --arg tool "$tool" --arg config "$cfg" \
+              '{name:$name, dir:$dir, tool:$tool, config:$config}'
+          else
+            printf '{"name":"%s","dir":"%s","tool":"%s","config":"%s"}\n' \
+              "$name" "$dir" "$tool" "$cfg"
+          fi
+        }
+
+        entries=""
+        if [ -n "${PATHS:-}" ]; then
+          # Explicit list mode.
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            [ -d "$p" ] || { echo "::warning::$p is not a directory — skipping" >&2; continue; }
+            if e=$(emit_one "$p"); then
+              entries+="$e"$'\n'
+            fi
+          done <<< "$PATHS"
+        else
+          # Scan mode.
+          for dir in "$CONFIGS_DIR"/*/; do
+            [ -d "$dir" ] || continue
+            if e=$(emit_one "$dir"); then
+              entries+="$e"$'\n'
+            fi
+          done
+        fi
+
+        # Compact JSON array. jq is the cleanest way; fall back to awk
+        # so the action works on minimal runners that lack jq.
+        if [ "$HAVE_JQ" = 1 ]; then
+          matrix=$(printf '%s' "$entries" | jq -cs '.')
+        else
+          matrix=$(
+            printf '%s' "$entries" | awk '
+              BEGIN { printf "[" }
+              NF    { if (n++) printf ","; printf "%s", $0 }
+              END   { printf "]" }
+            '
+          )
+        fi
+        count=$(printf '%s' "$entries" | grep -c '^{' || true)
+
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+        echo "count=$count"   >> "$GITHUB_OUTPUT"
+        if [ "$count" -eq 0 ]; then
+          echo "empty=true"  >> "$GITHUB_OUTPUT"
+        else
+          echo "empty=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        echo "Discovered $count config(s):"
+        printf '%s' "$entries"

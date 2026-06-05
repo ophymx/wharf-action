@@ -1,0 +1,31 @@
+#!/bin/sh
+# Stub cooper for wharf-action smoke tests. Honors the cooper CLI
+# surface enough for the publish action's validate + discover flow:
+#   cooper --version           → print version, exit 0
+#   cooper validate <cfg>      → exit 0 if <cfg> exists, else exit 1
+#   cooper discover -o <plan> <cfg> → write a trivial plan.json, exit 0
+set -eu
+
+case "${1:-}" in
+  --version) echo "cooper 0.0.0-stub"; exit 0 ;;
+  validate)
+    [ -f "${2:-}" ] || { echo "stub-cooper: missing config: ${2:-}" >&2; exit 1; }
+    exit 0
+    ;;
+  discover)
+    shift
+    out=""
+    cfg=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *)  cfg="$1"; shift ;;
+      esac
+    done
+    [ -n "$out" ] || { echo "stub-cooper: -o required" >&2; exit 2; }
+    [ -f "$cfg" ] || { echo "stub-cooper: missing config: $cfg" >&2; exit 1; }
+    printf '{"tool":"cooper","config":"%s","packages":[]}\n' "$cfg" > "$out"
+    exit 0
+    ;;
+  *) echo "stub-cooper: unhandled: $*" >&2; exit 99 ;;
+esac

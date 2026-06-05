@@ -1,0 +1,23 @@
+# Fixture for wharf-action smoke tests. Shape mirrors apt-wharf's
+# hashicorp example, trimmed to a single target.
+
+package:
+  name: chandler-pkg-archive-keyring
+  version: "1.0"
+  description: Fixture chandler recipe for wharf-action smoke tests.
+  maintainer: "Fixture <fixture@example.invalid>"
+  homepage: https://example.invalid
+
+targets:
+  - { distro: debian, codename: trixie }
+
+keys:
+  chandler-pkg-archive-keyring:
+    url: https://example.invalid/gpg
+
+sources:
+  - id: chandler-pkg
+    uris: https://example.invalid/apt
+    suites: "{{.Codename}}"
+    components: main
+    key: chandler-pkg-archive-keyring

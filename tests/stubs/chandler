@@ -1,0 +1,27 @@
+#!/bin/sh
+# Stub chandler for wharf-action smoke tests. Same surface as cooper.
+set -eu
+
+case "${1:-}" in
+  --version) echo "chandler 0.0.0-stub"; exit 0 ;;
+  validate)
+    [ -f "${2:-}" ] || { echo "stub-chandler: missing config: ${2:-}" >&2; exit 1; }
+    exit 0
+    ;;
+  discover)
+    shift
+    out=""
+    cfg=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *)  cfg="$1"; shift ;;
+      esac
+    done
+    [ -n "$out" ] || { echo "stub-chandler: -o required" >&2; exit 2; }
+    [ -f "$cfg" ] || { echo "stub-chandler: missing config: $cfg" >&2; exit 1; }
+    printf '{"tool":"chandler","config":"%s","packages":[]}\n' "$cfg" > "$out"
+    exit 0
+    ;;
+  *) echo "stub-chandler: unhandled: $*" >&2; exit 99 ;;
+esac

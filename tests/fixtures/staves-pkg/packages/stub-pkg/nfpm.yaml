@@ -1,0 +1,8 @@
+name: stub-pkg
+version: 1.0.0
+arch: all
+platform: linux
+maintainer: "Fixture <fixture@example.invalid>"
+description: Fixture staves payload for wharf-action smoke tests.
+section: admin
+contents: []

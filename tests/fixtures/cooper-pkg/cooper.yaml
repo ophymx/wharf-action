@@ -1,0 +1,10 @@
+# Fixture for wharf-action smoke tests. Shape mirrors apt-wharf's hugo
+# example. Contents aren't parsed in CI because tests/stubs/cooper
+# short-circuits `validate`; they exist so a curious reader sees a
+# realistic cooper recipe.
+
+github:
+  token_env: GITHUB_TOKEN
+
+packages:
+  - ./packages/cooper-pkg.yaml

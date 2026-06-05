@@ -1,0 +1,237 @@
+name: wharf-action / publish
+description: >
+  Run apt-wharf against a single config directory. Detects the recipe
+  type (cooper/staves/chandler), runs `validate`, optionally runs
+  `discover` and hands the plan to `drayman reconcile`.
+
+inputs:
+  config-dir:
+    description: >
+      Path to a single config directory containing one of `cooper.yaml`,
+      `staves.yaml`, or `chandler.yaml` (e.g. `configs/mypkg`).
+    required: true
+  mode:
+    description: >
+      `validate` runs `<tool> validate` only (offline, no network).
+      `publish` runs validate + discover + `drayman reconcile`.
+    required: false
+    default: publish
+  tool:
+    description: >
+      Skip auto-detection by specifying the tool: `cooper`, `staves`,
+      or `chandler`. Useful when the matrix action already detected it.
+    required: false
+    default: ""
+
+  github-token:
+    description: >
+      Read-only GitHub PAT, passed to `cooper discover` as
+      `GITHUB_TOKEN` for release-API lookups.
+    required: false
+    default: ""
+
+  # ── drayman backend ──────────────────────────────────────────────
+  backend:
+    description: >
+      Drayman backend, required when `mode=publish`. One of `aptly`,
+      `reprepro-local`, `reprepro-ssh`.
+    required: false
+    default: ""
+
+  # aptly shortcuts — most consumers will set these.
+  aptly-url:
+    description: Aptly API URL (when `backend=aptly`).
+    required: false
+    default: ""
+  aptly-token:
+    description: >
+      Aptly bearer token, exported as `APTLY_TOKEN` for drayman
+      (when `backend=aptly`).
+    required: false
+    default: ""
+  repo:
+    description: Aptly repo name (when `backend=aptly`).
+    required: false
+    default: ""
+  publish-prefix:
+    description: >
+      Aptly publish prefix, e.g. `filesystem:my-endpoint:.` — addresses a
+      named `FileSystemPublishEndpoints` entry in aptly.conf.
+    required: false
+    default: ""
+  publish-distribution:
+    description: Aptly publish distribution, e.g. `stable`.
+    required: false
+    default: ""
+
+  drayman-extra-args:
+    description: >
+      Extra arguments appended to `drayman reconcile`, one per line.
+      Each non-empty line becomes a single argv element, so values with
+      embedded whitespace are passed through verbatim — no shell quoting
+      required. Example:
+
+          drayman-extra-args: |
+            --reprepro-host
+            host with spaces
+            --reprepro-component
+            main
+
+      Useful for reprepro backends or any flag the action doesn't
+      model explicitly.
+    required: false
+    default: ""
+
+  # ── binary path overrides ────────────────────────────────────────
+  cooper-bin:
+    description: Path to the `cooper` binary.
+    required: false
+    default: cooper
+  staves-bin:
+    description: Path to the `staves` binary.
+    required: false
+    default: staves
+  chandler-bin:
+    description: Path to the `chandler` binary.
+    required: false
+    default: chandler
+  drayman-bin:
+    description: Path to the `drayman` binary.
+    required: false
+    default: drayman
+
+outputs:
+  tool:
+    description: Detected (or supplied) tool.
+    value: ${{ steps.detect.outputs.tool }}
+  config:
+    description: Resolved path to the recipe file.
+    value: ${{ steps.detect.outputs.config }}
+  plan:
+    description: Path to the emitted plan.json (publish mode only).
+    value: ${{ steps.discover.outputs.plan }}
+
+runs:
+  using: composite
+  steps:
+    # The cooper / staves / chandler / drayman binaries must already be
+    # on PATH. Either run inside a container image that has them
+    # apt-installed, or precede this step with
+    # `uses: ophymx/wharf-action/setup@v1`.
+
+    # ── 1. Detect recipe ──────────────────────────────────────────
+    - name: Detect recipe
+      id: detect
+      shell: bash
+      env:
+        DIR: ${{ inputs.config-dir }}
+        TOOL_IN: ${{ inputs.tool }}
+      run: |
+        set -euo pipefail
+        dir="${DIR%/}"
+        [ -d "$dir" ] || { echo "::error::config-dir '$dir' does not exist"; exit 1; }
+
+        tool="${TOOL_IN:-}"
+        if [ -z "$tool" ]; then
+          if   [ -f "$dir/cooper.yaml"   ]; then tool=cooper
+          elif [ -f "$dir/staves.yaml"   ]; then tool=staves
+          elif [ -f "$dir/chandler.yaml" ]; then tool=chandler
+          else
+            echo "::error::$dir has no recognized recipe (cooper/staves/chandler.yaml)"
+            exit 1
+          fi
+        fi
+        cfg="$dir/${tool}.yaml"
+        [ -f "$cfg" ] || { echo "::error::expected $cfg to exist"; exit 1; }
+
+        name="$(basename "$dir")"
+        echo "tool=$tool"     >> "$GITHUB_OUTPUT"
+        echo "config=$cfg"    >> "$GITHUB_OUTPUT"
+        echo "name=$name"     >> "$GITHUB_OUTPUT"
+        echo "Recipe: $tool ($cfg)"
+
+    # ── 2. Validate (always; cheap + offline) ─────────────────────
+    - name: Validate
+      shell: bash
+      env:
+        TOOL: ${{ steps.detect.outputs.tool }}
+        CFG: ${{ steps.detect.outputs.config }}
+        COOPER: ${{ inputs.cooper-bin }}
+        STAVES: ${{ inputs.staves-bin }}
+        CHANDLER: ${{ inputs.chandler-bin }}
+      run: |
+        set -euo pipefail
+        case "$TOOL" in
+          cooper)   bin="$COOPER"   ;;
+          staves)   bin="$STAVES"   ;;
+          chandler) bin="$CHANDLER" ;;
+          *) echo "::error::unknown tool: $TOOL (expected cooper/staves/chandler)"; exit 1 ;;
+        esac
+        "$bin" validate "$CFG"
+
+    # ── 3. Discover (publish mode only) ───────────────────────────
+    - name: Discover
+      id: discover
+      if: ${{ inputs.mode == 'publish' }}
+      shell: bash
+      env:
+        TOOL: ${{ steps.detect.outputs.tool }}
+        CFG: ${{ steps.detect.outputs.config }}
+        NAME: ${{ steps.detect.outputs.name }}
+        COOPER: ${{ inputs.cooper-bin }}
+        STAVES: ${{ inputs.staves-bin }}
+        CHANDLER: ${{ inputs.chandler-bin }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        case "$TOOL" in
+          cooper)   bin="$COOPER"   ;;
+          staves)   bin="$STAVES"   ;;
+          chandler) bin="$CHANDLER" ;;
+          *) echo "::error::unknown tool: $TOOL (expected cooper/staves/chandler)"; exit 1 ;;
+        esac
+        plan="${RUNNER_TEMP:-/tmp}/${NAME}.plan.json"
+        # cooper/staves/chandler use Go's stdlib flag package, which
+        # stops parsing at the first non-flag positional arg. The -o
+        # flag must come before the CONFIG positional.
+        "$bin" discover -o "$plan" "$CFG"
+        echo "plan=$plan" >> "$GITHUB_OUTPUT"
+
+    # ── 4. Reconcile (publish mode only) ──────────────────────────
+    - name: Reconcile
+      if: ${{ inputs.mode == 'publish' }}
+      shell: bash
+      env:
+        DRAYMAN: ${{ inputs.drayman-bin }}
+        PLAN: ${{ steps.discover.outputs.plan }}
+        BACKEND: ${{ inputs.backend }}
+        APTLY_URL: ${{ inputs.aptly-url }}
+        APTLY_TOKEN: ${{ inputs.aptly-token }}
+        REPO: ${{ inputs.repo }}
+        PUBLISH_PREFIX: ${{ inputs.publish-prefix }}
+        PUBLISH_DISTRIBUTION: ${{ inputs.publish-distribution }}
+        EXTRA: ${{ inputs.drayman-extra-args }}
+      run: |
+        set -euo pipefail
+        [ -n "$BACKEND" ] || { echo "::error::backend is required when mode=publish"; exit 1; }
+
+        args=(reconcile "$PLAN" --backend "$BACKEND")
+        case "$BACKEND" in
+          aptly)
+            [ -n "$APTLY_URL" ] || { echo "::error::aptly-url is required for backend=aptly"; exit 1; }
+            args+=(--aptly-url "$APTLY_URL")
+            [ -n "$REPO" ]                 && args+=(--repo "$REPO")
+            [ -n "$PUBLISH_PREFIX" ]       && args+=(--publish-prefix "$PUBLISH_PREFIX")
+            [ -n "$PUBLISH_DISTRIBUTION" ] && args+=(--publish-distribution "$PUBLISH_DISTRIBUTION")
+            ;;
+        esac
+        # One line = one argv element. Lets callers pass values with
+        # embedded spaces (reprepro hostnames, paths, etc.) without
+        # needing to think about shell quoting.
+        if [ -n "$EXTRA" ]; then
+          while IFS= read -r a; do
+            [ -n "$a" ] && args+=("$a")
+          done <<< "$EXTRA"
+        fi
+
+        "$DRAYMAN" "${args[@]}"

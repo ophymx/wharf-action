@@ -1,0 +1,25 @@
+---
+# Doc 1 — cooper sidecar
+source:
+  github:
+    repo: example/cooper-pkg
+    release: latest
+version_from: tag_strip_v
+arches:
+  amd64:
+    asset: "cooper-pkg_${VERSION}_linux-amd64.tar.gz"
+
+---
+# Doc 2 — vanilla nfpm
+name: cooper-pkg
+version: ${VERSION}
+arch: ${ARCH}
+platform: linux
+maintainer: "Fixture <fixture@example.invalid>"
+description: Fixture cooper recipe for wharf-action smoke tests.
+section: utils
+contents:
+  - src: ${ASSETS}/cooper-pkg
+    dst: /usr/bin/cooper-pkg
+    file_info:
+      mode: 0755
